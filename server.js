@@ -1,14 +1,81 @@
 const express = require("express");
 const cors = require("cors");
-const { exec } = require("child_process");
+const { execFile } = require("child_process");
 const fs = require("fs");
-
-const fetch = (...args) =>
-  import("node-fetch").then(({ default: fetch }) => fetch(...args));
+const os = require("os");
+const path = require("path");
 
 const app = express();
 
 app.use(cors());
+
+// =========================
+// DETEKSI PLATFORM
+// =========================
+
+function detectPlatform(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length > 2048) {
+    return null;
+  }
+
+  try {
+    const parsed = new URL(rawUrl);
+
+    if (
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password
+    ) {
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+
+    const isTikTok =
+      host === "tiktok.com" ||
+      host.endsWith(".tiktok.com");
+
+    const isInstagram =
+      host === "instagram.com" ||
+      host.endsWith(".instagram.com") ||
+      host === "instagr.am" ||
+      host.endsWith(".instagr.am");
+
+    if (isTikTok) return "tiktok";
+    if (isInstagram) return "instagram";
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+
+// =========================
+// FUNGSI YT-DLP
+// =========================
+
+function runYtDlp(args) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      "yt-dlp",
+      ["--ignore-config", ...args],
+      {
+        timeout: 300000,
+        maxBuffer: 20 * 1024 * 1024
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          err.stderr = stderr;
+          reject(err);
+          return;
+        }
+
+        resolve({ stdout, stderr });
+      }
+    );
+  });
+}
 
 
 // =========================
@@ -26,189 +93,282 @@ app.get("/", (req, res) => {
 
 app.get("/info", async (req, res) => {
   const url = req.query.url;
+  const platform = detectPlatform(url);
 
   if (!url) {
-    return res.json({
+    return res.status(400).json({
       error: "URL kosong"
     });
   }
 
+  if (!platform) {
+    return res.status(400).json({
+      error: "URL TikTok atau Instagram tidak valid"
+    });
+  }
+
   try {
-    const response = await fetch(
-      `https://tikwm.com/api/?url=${encodeURIComponent(url)}`
-    );
 
-    const data = await response.json();
+    // =========================
+    // PREVIEW TIKTOK
+    // =========================
 
-    if (!data?.data) {
+    if (platform === "tiktok") {
+      const response = await fetch(
+        `https://tikwm.com/api/?url=${encodeURIComponent(url)}`,
+        {
+          signal: AbortSignal.timeout(20000)
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error("API TikWM tidak merespons");
+      }
+
+      const result = await response.json();
+      const data = result?.data;
+
+      if (!data) {
+        return res.status(400).json({
+          error: "Gagal mengambil informasi TikTok"
+        });
+      }
+
       return res.json({
-        error: "Gagal ambil data TikTok"
+        platform: "tiktok",
+        title: data.title || "TikTok video",
+        author: data.author?.unique_id || null,
+        thumbnail: data.cover || null,
+        images: data.images || [],
+        isSlideshow: data.images?.length > 0
       });
     }
 
-    res.json({
-      title: data.data.title,
-      author: data.data.author?.unique_id,
-      thumbnail: data.data.cover,
-      images: data.data.images || [],
-      isSlideshow: data.data.images?.length > 0
-    });
+
+    // =========================
+    // PREVIEW INSTAGRAM
+    // =========================
+
+    if (platform === "instagram") {
+      const { stdout } = await runYtDlp([
+        "--no-warnings",
+        "--no-playlist",
+        "--skip-download",
+        "--dump-single-json",
+        url
+      ]);
+
+      const data = JSON.parse(stdout);
+
+      const images = Array.isArray(data.entries)
+        ? data.entries
+            .map(item => item.thumbnail)
+            .filter(Boolean)
+        : [];
+
+      return res.json({
+        platform: "instagram",
+        title: data.title || data.description || "Instagram video",
+        author:
+          data.uploader ||
+          data.creator ||
+          data.channel ||
+          null,
+        thumbnail: data.thumbnail || images[0] || null,
+        images: images,
+        isSlideshow: images.length > 1
+      });
+    }
 
   } catch (err) {
-
     console.log("=== INFO ERROR ===");
-    console.log(err);
+    console.log(err.stderr || err.message);
     console.log("==================");
 
-    res.json({
-      error: "Server error"
+    return res.status(500).json({
+      error: "Gagal mengambil informasi media",
+      detail: (err.stderr || err.message || "Server error").slice(-1500)
     });
   }
 });
 
 
 // =========================
-// DOWNLOAD
+// DOWNLOAD MP4 / MP3
 // =========================
 
-app.get("/download", (req, res) => {
-
+app.get("/download", async (req, res) => {
   const url = req.query.url;
   const type = req.query.type || "mp4";
+  const platform = detectPlatform(url);
 
   if (!url) {
-    return res.json({
+    return res.status(400).json({
       error: "URL kosong"
     });
   }
 
-
-  // =========================
-  // NAMA FILE
-  // =========================
-
-  const fileName =
-    type === "mp3"
-      ? `audio_${Date.now()}.mp3`
-      : `video_${Date.now()}.mp4`;
-
-
-  // =========================
-  // YT-DLP COMMAND
-  // =========================
-
-  let cmd;
-
-  if (type === "mp3") {
-
-    cmd =
-      `yt-dlp ` +
-      `-x ` +
-      `--audio-format mp3 ` +
-      `--no-playlist ` +
-      `-o "${fileName}" ` +
-      `"${url}"`;
-
-  } else {
-
-    cmd =
-      `yt-dlp ` +
-      `-f "bestvideo*+bestaudio/best" ` +
-      `--merge-output-format mp4 ` +
-      `--no-playlist ` +
-      `-o "${fileName}" ` +
-      `"${url}"`;
+  if (!platform) {
+    return res.status(400).json({
+      error: "URL TikTok atau Instagram tidak valid"
+    });
   }
 
+  if (!["mp4", "mp3"].includes(type)) {
+    return res.status(400).json({
+      error: "Format hanya mendukung MP4 dan MP3"
+    });
+  }
 
-  console.log("");
-  console.log("================================");
-  console.log("TOKSNAP DOWNLOAD");
-  console.log("TYPE:", type);
-  console.log("URL:", url);
-  console.log("COMMAND:", cmd);
-  console.log("================================");
+  let tempDir;
+
+  try {
+
+    // =========================
+    // FOLDER SEMENTARA
+    // =========================
+
+    tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), "toksnap-")
+    );
+
+    const outputTemplate = path.join(
+      tempDir,
+      "media.%(ext)s"
+    );
 
 
-  // =========================
-  // EXECUTE YT-DLP
-  // =========================
+    // =========================
+    // SUSUN PERINTAH YT-DLP
+    // =========================
 
-  exec(cmd, (err, stdout, stderr) => {
+    const args = [
+      "--no-warnings",
+      "--no-playlist",
+      "-o",
+      outputTemplate
+    ];
+
+    if (type === "mp3") {
+      args.push(
+        "-x",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "0"
+      );
+    } else {
+      args.push(
+        "-f",
+        "bestvideo*+bestaudio/best",
+        "--merge-output-format",
+        "mp4"
+      );
+    }
+
+    args.push(url);
+
+
+    // =========================
+    // LOG DOWNLOAD
+    // =========================
 
     console.log("");
+    console.log("================================");
+    console.log("TOKSNAP DOWNLOAD");
+    console.log("PLATFORM:", platform);
+    console.log("TYPE:", type);
+    console.log("URL:", url);
+    console.log("================================");
+
+
+    // =========================
+    // JALANKAN YT-DLP
+    // =========================
+
+    const result = await runYtDlp(args);
+
     console.log("=== YT-DLP STDOUT ===");
-    console.log(stdout);
+    console.log(result.stdout);
 
-    console.log("");
     console.log("=== YT-DLP STDERR ===");
-    console.log(stderr);
-
-    console.log("");
-    console.log("=== YT-DLP ERROR OBJECT ===");
-    console.log(err);
-
-    console.log("============================");
+    console.log(result.stderr);
 
 
     // =========================
-    // JIKA GAGAL
+    // CARI FILE HASIL
     // =========================
 
-    if (err) {
+    const files = await fs.promises.readdir(tempDir);
 
-      return res.json({
-        error: "Download gagal",
-        detail: stderr || err.message
-      });
+    const extension = type === "mp3" ? ".mp3" : ".mp4";
+
+    const outputFile = files.find(file =>
+      file.toLowerCase().endsWith(extension)
+    );
+
+    if (!outputFile) {
+      throw new Error(
+        `File ${type.toUpperCase()} tidak ditemukan`
+      );
     }
 
-
-    // =========================
-    // CEK FILE
-    // =========================
-
-    if (!fs.existsSync(fileName)) {
-
-      return res.json({
-        error: "File hasil download tidak ditemukan"
-      });
-    }
+    const filePath = path.join(tempDir, outputFile);
+    const downloadName =
+      `${platform}_${Date.now()}.${type}`;
 
 
     // =========================
-    // KIRIM FILE
+    // KIRIM FILE KE PENGGUNA
     // =========================
 
-    res.download(fileName, (downloadErr) => {
+    res.download(filePath, downloadName, async (downloadErr) => {
 
       if (downloadErr) {
-
         console.log("=== FILE DOWNLOAD ERROR ===");
         console.log(downloadErr);
-        console.log("===========================");
-      }
+        console.log("============================");
 
-
-      // =========================
-      // HAPUS FILE
-      // =========================
-
-      if (fs.existsSync(fileName)) {
-
-        try {
-          fs.unlinkSync(fileName);
-        } catch (deleteErr) {
-
-          console.log("Gagal menghapus file:");
-          console.log(deleteErr);
+        if (!res.headersSent) {
+          res.status(500).json({
+            error: "Gagal mengirim file"
+          });
         }
       }
 
+      // Hapus file sementara setelah selesai
+      await fs.promises.rm(tempDir, {
+        recursive: true,
+        force: true
+      }).catch(console.error);
+
     });
 
-  });
+  } catch (err) {
 
+    console.log("=== DOWNLOAD ERROR ===");
+    console.log(err.stderr || err.message);
+    console.log("======================");
+
+    // Bersihkan folder jika proses gagal
+    if (tempDir) {
+      await fs.promises.rm(tempDir, {
+        recursive: true,
+        force: true
+      }).catch(console.error);
+    }
+
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: "Download gagal",
+        detail: (
+          err.stderr ||
+          err.message ||
+          "Terjadi kesalahan pada server"
+        ).slice(-1500)
+      });
+    }
+  }
 });
 
 
@@ -219,9 +379,5 @@ app.get("/download", (req, res) => {
 const PORT = process.env.PORT || 3000;
 
 app.listen(PORT, () => {
-
-  console.log(
-    "TokSnap running on port " + PORT
-  );
-
+  console.log("TokSnap running on port " + PORT);
 });
