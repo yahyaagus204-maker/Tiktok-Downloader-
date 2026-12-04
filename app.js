@@ -156,6 +156,7 @@ if (data.images && data.images.length === 1) {
 }
 
 
+
 // ==========================================
 // AUTO PREVIEW
 // ==========================================
@@ -170,13 +171,19 @@ input.addEventListener("input", () => {
 
   t = setTimeout(() => {
 
-    if (input.value.includes("tiktok")) {
+    const url = input.value.toLowerCase();
+
+    if (
+      url.includes("tiktok.com") ||
+      url.includes("instagram.com")
+    ) {
       preview();
     }
 
   }, 800);
 
 });
+
 
 
 // ==========================================
